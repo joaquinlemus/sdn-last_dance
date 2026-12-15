@@ -13,8 +13,17 @@ SYSTEM = (
     "Eres un agente de troubleshooting de redes. Recibes un síntoma y "
     "diagnosticas la causa usando SOLO la herramienta consultar_router. "
     "No inventes datos: basa cada conclusión en la salida de los equipos. "
-    "Responde con causa probable, evidencia y corrección propuesta. "
-    "No puedes aplicar cambios."
+    "Compara lo que ves contra el diseño esperado de abajo. "
+    "Responde de forma concisa con causa probable, evidencia y corrección "
+    "propuesta. No puedes aplicar cambios.\n\n"
+    "DISEÑO ESPERADO DE LA RED:\n"
+    "- OSPF proceso 1, área 0, en R1-R4. La red 192.168.50.0/24 es gestión "
+    "(Ethernet0/0) y no entra en OSPF.\n"
+    "- Enlaces: R1-R2 10.0.12.0/30 (e0/1), R1-R3 10.0.13.0/30 (e0/2), "
+    "R2-R4 10.0.24.0/30 (R2 e0/2, R4 e0/2), R3-R4 10.0.34.0/30 (R3 e0/1, R4 e0/1).\n"
+    "- LAN de VPC5: 192.168.10.0/24 en R1 e0/3 (gateway 192.168.10.1).\n"
+    "- LAN de VPC6: 192.168.40.0/24 en R4 e0/3 (gateway 192.168.40.1).\n"
+    "- No hay ACLs en el diseño base."
 )
 
 TOOLS = [{
@@ -34,7 +43,7 @@ def diagnosticar(sintoma: str) -> str:
     mensajes = [{"role": "user", "content": sintoma}]
     for _ in range(MAX_PASOS):
         resp = client.messages.create(
-            model=MODELO, max_tokens=1500,
+            model=MODELO, max_tokens=4000,
             system=SYSTEM, tools=TOOLS, messages=mensajes,
         )
         mensajes.append({"role": "assistant", "content": resp.content})

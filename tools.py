@@ -16,6 +16,9 @@ SHOW_PERMITIDOS = {
     "rutas": "show ip route",
     "ospf_vecinos": "show ip ospf neighbor",
     "acls": "show access-lists",
+    "protocolos": "show ip protocols",
+    "ospf_config": "show running-config | section router ospf",
+    "detalle_interfaces": "show ip interface",
 }
 
 def consultar(router: str, consulta: str) -> str:
