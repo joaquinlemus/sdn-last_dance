@@ -1,6 +1,8 @@
 import os
 import sys
 import anthropic
+import getpass
+from vault import abrir
 from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
 from policy import validate
@@ -8,7 +10,7 @@ from flow import ejecutar_cambio
 from audit import registrar
 
 load_dotenv()
-client = anthropic.Anthropic()
+client = None   # se crea al arrancar, cuando la bóveda ya está abierta
 MODELO = os.environ.get("MODELO", "claude-haiku-5-5")
 MAX_PASOS = 10
 
@@ -18,12 +20,21 @@ SYSTEM = (
     "No inventes datos: basa cada conclusión en la salida de los equipos. "
     "Compara lo que ves contra el diseño esperado de abajo. "
     "Responde de forma concisa con causa probable y evidencia.\n"
+    "REGLAS DE DIAGNÓSTICO:\n"
+    "- Distingue hechos de inferencias. Solo afirma que algo falla si la "
+    "evidencia lo demuestra. No puedes probar conectividad extremo a extremo "
+    "desde un host: si no encuentras ninguna falla, di 'no encontré evidencia "
+    "de fallas' e indica qué no pudiste verificar.\n"
+    "- Una ACL definida pero no aplicada a ninguna interfaz no filtra tráfico. "
+    "Los contadores de coincidencias son históricos y no prueban un bloqueo actual.\n"
+    "- Si no hay una falla demostrada, NO llames a proponer_cambio.\n"
     "Cuando conozcas la causa, llama a proponer_cambio con los comandos "
     "exactos de configuración y con comprobaciones de solo lectura que "
     "demuestren que el problema quedó resuelto. proponer_cambio NO aplica "
     "nada: una persona debe aprobarlo. Solo puedes proponer comandos sobre "
     "interfaces Ethernet0/1-3, ip address, ip access-group, router ospf 1, "
-    "network y shutdown. Nunca toques Ethernet0/0 (gestión).\n\n"
+    "network, shutdown y 'no ip access-list extended <nombre>'. "
+    "Nunca toques Ethernet0/0 (gestión).\n\n"
     "DISEÑO ESPERADO DE LA RED:\n"
     "- OSPF proceso 1, área 0, en R1-R4. La red 192.168.50.0/24 es gestión "
     "(Ethernet0/0) y no entra en OSPF.\n"
@@ -77,6 +88,30 @@ TOOLS = [
 ]
 
 
+def propuesta_valida(p):
+    """El schema no garantiza nada: se valida la estructura en código."""
+    if p.get("router") not in ROUTERS:
+        return False, "router inválido o ausente"
+    cmds = p.get("comandos")
+    if not isinstance(cmds, list) or not cmds or not all(isinstance(c, str) for c in cmds):
+        return False, "comandos debe ser una lista de textos no vacía"
+    just = p.get("justificacion")
+    if not isinstance(just, str) or not just.strip():
+        return False, "falta la justificación"
+    if "<parameter" in just or "</" in just:
+        return False, "la justificación contiene marcas de formato; escribe solo texto"
+    comps = p.get("comprobaciones")
+    if not isinstance(comps, list) or not comps:
+        return False, "falta comprobaciones (lista no vacía)"
+    for c in comps:
+        if (not isinstance(c, dict) or c.get("router") not in ROUTERS
+                or c.get("consulta") not in SHOW_PERMITIDOS):
+            return False, "alguna comprobación tiene router o consulta no válidos"
+        if "debe_contener" not in c and "no_debe_contener" not in c:
+            return False, "cada comprobación necesita debe_contener o no_debe_contener"
+    return True, "ok"
+
+
 def diagnosticar(sintoma: str):
     registrar("sintoma", sintoma=sintoma, modelo=MODELO)
     mensajes = [{"role": "user", "content": sintoma}]
@@ -104,7 +139,9 @@ def diagnosticar(sintoma: str):
                 resultados.append({"type": "tool_result", "tool_use_id": b.id,
                                    "content": contenido})
             elif b.name == "proponer_cambio":
-                ok, motivo = validate(b.input.get("comandos", []))
+                ok, motivo = propuesta_valida(b.input)
+                if ok:
+                    ok, motivo = validate(b.input["comandos"])
                 if ok:
                     propuesta = b.input
                     registrar("propuesta", router=b.input.get("router"),
@@ -116,7 +153,8 @@ def diagnosticar(sintoma: str):
                     registrar("propuesta_rechazada_por_politica",
                               router=b.input.get("router"),
                               comandos=b.input.get("comandos"), motivo=motivo)
-                    msg = f"Propuesta rechazada por la política: {motivo}"
+                    msg = (f"Propuesta rechazada: {motivo}. "
+                           "Corrígela y vuelve a llamar a proponer_cambio.")
                 resultados.append({"type": "tool_result", "tool_use_id": b.id,
                                    "content": msg, "is_error": not ok})
         mensajes.append({"role": "user", "content": resultados})
@@ -139,6 +177,12 @@ def pedir_aprobacion(p) -> bool:
 
 
 if __name__ == "__main__":
+    try:
+        os.environ.update(abrir(getpass.getpass("Frase maestra: ")))
+    except (PermissionError, FileNotFoundError) as e:
+        sys.exit(f"No se pudo abrir la bóveda: {e}")
+    client = anthropic.Anthropic()
+
     informe, propuesta = diagnosticar(" ".join(sys.argv[1:]))
     print(informe)
     if propuesta:
