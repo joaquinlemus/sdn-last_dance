@@ -7,7 +7,8 @@ from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
 from policy import validate
 from flow import ejecutar_cambio, verificar
-from audit import registrar
+from auth import iniciar_sesion
+from audit import registrar, definir_usuario
 
 load_dotenv()
 client = None   # se crea al arrancar, cuando la bóveda ya está abierta
@@ -182,6 +183,9 @@ def pedir_aprobacion(p) -> bool:
 
 
 if __name__ == "__main__":
+    usuario = iniciar_sesion()
+    definir_usuario(usuario)
+    registrar("login_ok")
     try:
         os.environ.update(abrir(getpass.getpass("Frase maestra: ")))
     except (PermissionError, FileNotFoundError) as e:
