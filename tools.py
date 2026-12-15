@@ -1,6 +1,7 @@
 import os
 from dotenv import load_dotenv
 from netmiko import ConnectHandler
+from redact import ocultar
 
 load_dotenv()
 
@@ -30,4 +31,6 @@ def consultar(router: str, consulta: str) -> str:
         username="jocasta",
         password=os.environ["ROUTER_PASS"],
     ) as conn:
-        return conn.send_command(SHOW_PERMITIDOS[consulta])
+        salida = conn.send_command(SHOW_PERMITIDOS[consulta])
+    salida = ocultar(salida)
+    return salida if salida.strip() else "(sin salida: no hay datos para esta consulta)"

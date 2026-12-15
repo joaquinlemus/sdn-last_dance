@@ -3,6 +3,9 @@ import sys
 import anthropic
 from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
+from policy import validate
+from flow import ejecutar_cambio
+from audit import registrar
 
 load_dotenv()
 client = anthropic.Anthropic()
@@ -11,11 +14,16 @@ MAX_PASOS = 10
 
 SYSTEM = (
     "Eres un agente de troubleshooting de redes. Recibes un síntoma y "
-    "diagnosticas la causa usando SOLO la herramienta consultar_router. "
+    "diagnosticas la causa usando SOLO las herramientas disponibles. "
     "No inventes datos: basa cada conclusión en la salida de los equipos. "
     "Compara lo que ves contra el diseño esperado de abajo. "
-    "Responde de forma concisa con causa probable, evidencia y corrección "
-    "propuesta. No puedes aplicar cambios.\n\n"
+    "Responde de forma concisa con causa probable y evidencia.\n"
+    "Cuando conozcas la causa, llama a proponer_cambio con los comandos "
+    "exactos de configuración y con comprobaciones de solo lectura que "
+    "demuestren que el problema quedó resuelto. proponer_cambio NO aplica "
+    "nada: una persona debe aprobarlo. Solo puedes proponer comandos sobre "
+    "interfaces Ethernet0/1-3, ip address, ip access-group, router ospf 1, "
+    "network y shutdown. Nunca toques Ethernet0/0 (gestión).\n\n"
     "DISEÑO ESPERADO DE LA RED:\n"
     "- OSPF proceso 1, área 0, en R1-R4. La red 192.168.50.0/24 es gestión "
     "(Ethernet0/0) y no entra en OSPF.\n"
@@ -26,21 +34,53 @@ SYSTEM = (
     "- No hay ACLs en el diseño base."
 )
 
-TOOLS = [{
-    "name": "consultar_router",
-    "description": "Ejecuta una consulta de solo lectura en un router.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "router": {"type": "string", "enum": list(ROUTERS)},
-            "consulta": {"type": "string", "enum": list(SHOW_PERMITIDOS)},
+TOOLS = [
+    {
+        "name": "consultar_router",
+        "description": "Ejecuta una consulta de solo lectura en un router.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "router": {"type": "string", "enum": list(ROUTERS)},
+                "consulta": {"type": "string", "enum": list(SHOW_PERMITIDOS)},
+            },
+            "required": ["router", "consulta"],
         },
-        "required": ["router", "consulta"],
     },
-}]
+    {
+        "name": "proponer_cambio",
+        "description": ("Propone un cambio de configuración. NO lo aplica: "
+                        "queda pendiente de aprobación humana."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "router": {"type": "string", "enum": list(ROUTERS)},
+                "comandos": {"type": "array", "items": {"type": "string"}},
+                "justificacion": {"type": "string"},
+                "comprobaciones": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "router": {"type": "string", "enum": list(ROUTERS)},
+                            "consulta": {"type": "string", "enum": list(SHOW_PERMITIDOS)},
+                            "debe_contener": {"type": "string"},
+                            "no_debe_contener": {"type": "string"},
+                        },
+                        "required": ["router", "consulta"],
+                    },
+                },
+            },
+            "required": ["router", "comandos", "justificacion", "comprobaciones"],
+        },
+    },
+]
 
-def diagnosticar(sintoma: str) -> str:
+
+def diagnosticar(sintoma: str):
+    registrar("sintoma", sintoma=sintoma, modelo=MODELO)
     mensajes = [{"role": "user", "content": sintoma}]
+    propuesta = None
     for _ in range(MAX_PASOS):
         resp = client.messages.create(
             model=MODELO, max_tokens=4000,
@@ -49,17 +89,68 @@ def diagnosticar(sintoma: str) -> str:
         mensajes.append({"role": "assistant", "content": resp.content})
 
         if resp.stop_reason != "tool_use":
-            return "".join(b.text for b in resp.content if b.type == "text")
+            informe = "".join(b.text for b in resp.content if b.type == "text")
+            return informe, propuesta
 
         resultados = []
         for b in resp.content:
-            if b.type == "tool_use":
-                print(f"  → {b.input}")
-                salida = consultar(b.input.get("router"), b.input.get("consulta"))
-                resultados.append({"type": "tool_result",
-                                   "tool_use_id": b.id, "content": salida})
+            if b.type != "tool_use":
+                continue
+            if b.name == "consultar_router":
+                router, consulta = b.input.get("router"), b.input.get("consulta")
+                print(f"  → consulta {b.input}")
+                registrar("consulta", router=router, consulta=consulta)
+                contenido = consultar(router, consulta)
+                resultados.append({"type": "tool_result", "tool_use_id": b.id,
+                                   "content": contenido})
+            elif b.name == "proponer_cambio":
+                ok, motivo = validate(b.input.get("comandos", []))
+                if ok:
+                    propuesta = b.input
+                    registrar("propuesta", router=b.input.get("router"),
+                              comandos=b.input.get("comandos"),
+                              justificacion=b.input.get("justificacion"),
+                              comprobaciones=b.input.get("comprobaciones"))
+                    msg = "Propuesta registrada. Pendiente de aprobación humana."
+                else:
+                    registrar("propuesta_rechazada_por_politica",
+                              router=b.input.get("router"),
+                              comandos=b.input.get("comandos"), motivo=motivo)
+                    msg = f"Propuesta rechazada por la política: {motivo}"
+                resultados.append({"type": "tool_result", "tool_use_id": b.id,
+                                   "content": msg, "is_error": not ok})
         mensajes.append({"role": "user", "content": resultados})
-    return "Límite de pasos alcanzado sin conclusión."
+    return "Límite de pasos alcanzado sin conclusión.", propuesta
+
+
+def pedir_aprobacion(p) -> bool:
+    print("\n=== CAMBIO PROPUESTO ===")
+    print(f"Router:        {p['router']}")
+    print(f"Justificación: {p['justificacion']}")
+    print("Comandos:")
+    for c in p["comandos"]:
+        print(f"    {c}")
+    print("Comprobaciones posteriores:")
+    for c in p["comprobaciones"]:
+        regla = (f"debe contener {c['debe_contener']!r}" if "debe_contener" in c
+                 else f"no debe contener {c.get('no_debe_contener')!r}")
+        print(f"    {c['router']}/{c['consulta']}: {regla}")
+    return input("\n¿Aprobar y aplicar? [s/N]: ").strip().lower() == "s"
+
 
 if __name__ == "__main__":
-    print(diagnosticar(" ".join(sys.argv[1:])))
+    informe, propuesta = diagnosticar(" ".join(sys.argv[1:]))
+    print(informe)
+    if propuesta:
+        if pedir_aprobacion(propuesta):
+            registrar("aprobado", router=propuesta["router"],
+                      comandos=propuesta["comandos"])
+            print("\nAplicando...")
+            r = ejecutar_cambio(propuesta["router"], propuesta["comandos"],
+                                propuesta["comprobaciones"])
+            registrar("resultado", **r)
+            print(r)
+        else:
+            registrar("rechazado", router=propuesta["router"],
+                      comandos=propuesta["comandos"])
+            print("\nCambio NO aprobado. No se modificó nada.")

@@ -1,6 +1,7 @@
 import time
 from tools import ROUTERS, consultar
 from changes import aplicar, revertir, conectar
+from audit import registrar
 
 
 def estado_ospf():
@@ -24,13 +25,21 @@ def verificar(comprobaciones):
     return fallos
 
 
-def ejecutar_cambio(router, comandos, comprobaciones, espera=40):
+def ejecutar_cambio(router, comandos, comprobaciones, espera=15):
     antes = estado_ospf()
-    ok, motivo, nombre = aplicar(router, comandos)
+
+    try:
+        ok, motivo, nombre = aplicar(router, comandos)
+    except Exception as e:                      # p. ej. fallo al respaldar
+        registrar("error", router=router, fase="aplicacion", detalle=str(e))
+        return {"resultado": "error", "detalle": str(e), "respaldo": None}
+
+    registrar("aplicacion", router=router, comandos=comandos,
+              ok=ok, detalle=motivo, respaldo=nombre)
     if not ok:
         return {"resultado": "rechazado", "detalle": motivo, "respaldo": nombre}
 
-    time.sleep(espera)                       # deja converger OSPF
+    time.sleep(espera)                          # deja converger OSPF
     fallos = verificar(comprobaciones)
     despues = estado_ospf()
     for r in ROUTERS:
@@ -40,10 +49,12 @@ def ejecutar_cambio(router, comandos, comprobaciones, espera=40):
     if fallos:
         with conectar(router) as conn:
             revertir(conn, nombre)
+        registrar("reversion", router=router, respaldo=nombre, motivos=fallos)
         time.sleep(espera)
         return {"resultado": "revertido", "detalle": fallos,
                 "respaldo": nombre, "ospf_tras_reversion": estado_ospf()}
 
     with conectar(router) as conn:
-        conn.send_command("write memory")    # solo se guarda si todo verificó
+        conn.send_command("write memory")       # solo se guarda si todo verificó
+    registrar("verificado_y_guardado", router=router, respaldo=nombre)
     return {"resultado": "exitoso", "detalle": [], "respaldo": nombre}
