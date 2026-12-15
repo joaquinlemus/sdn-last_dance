@@ -1,5 +1,8 @@
 import os
 from netmiko import ConnectHandler
+from dotenv import load_dotenv
+
+load_dotenv()
 
 router = {
     "device_type": "cisco_ios",
