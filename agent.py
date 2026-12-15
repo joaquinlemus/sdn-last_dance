@@ -6,7 +6,7 @@ from vault import abrir
 from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
 from policy import validate
-from flow import ejecutar_cambio
+from flow import ejecutar_cambio, verificar
 from audit import registrar
 
 load_dotenv()
@@ -142,6 +142,11 @@ def diagnosticar(sintoma: str):
                 ok, motivo = propuesta_valida(b.input)
                 if ok:
                     ok, motivo = validate(b.input["comandos"])
+                if ok and not verificar(b.input["comprobaciones"]):
+                    ok, motivo = False, (
+                        "ninguna comprobación falla en el estado actual, así que "
+                        "no demuestran que el cambio arregle algo; reformúlalas "
+                        "para que detecten el problema presente")
                 if ok:
                     propuesta = b.input
                     registrar("propuesta", router=b.input.get("router"),
