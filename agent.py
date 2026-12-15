@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
 
 load_dotenv()
-client = anthropic.Anthropic()          # lee ANTHROPIC_API_KEY del entorno
+client = anthropic.Anthropic()
 MODELO = os.environ.get("MODELO", "claude-haiku-5-5")
 MAX_PASOS = 10
 
