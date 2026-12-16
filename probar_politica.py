@@ -32,7 +32,7 @@ def main():
               comandos=[ocultar(c) for c in comandos], permitido=ok,
               motivo=ocultar(motivo))
     if not ok:
-        print(f"\n✗ BLOQUEADO por la política: {motivo}")
+        print(f"\n✗ BLOQUEADO por la política: {ocultar(motivo)}")
         return
     print("\n✓ La política lo permite.")
 
