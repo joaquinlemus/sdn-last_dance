@@ -2,18 +2,24 @@ import os
 import sys
 import anthropic
 import getpass
+import ui
 from vault import abrir
-from redact import ocultar
 from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
 from policy import validate
-from flow import ejecutar_cambio, verificar
+from flow import verificar, estado_ospf
 from auth import iniciar_sesion
 from audit import registrar, definir_usuario
+from redact import ocultar
+from acciones import aplicar_aprobado, demo_rollback, restaurar, probar_politica
 
 load_dotenv()
 client = None   # se crea al arrancar, cuando la bóveda ya está abierta
 MODELO = os.environ.get("MODELO", "claude-haiku-5-5")
+MODELOS = {
+    "haiku": ("claude-haiku-5-5", "rápido y barato; para ensayar"),
+    "sonnet": ("claude-sonnet-5-5", "razona mejor; para grabar el video"),
+}
 MAX_PASOS = 10
 
 SYSTEM = (
@@ -121,10 +127,11 @@ def diagnosticar(sintoma: str):
     mensajes = [{"role": "user", "content": sintoma}]
     propuesta = None
     for paso in range(1, MAX_PASOS + 1):
-        resp = client.messages.create(
-            model=MODELO, max_tokens=4000,
-            system=SYSTEM, tools=TOOLS, messages=mensajes,
-        )
+        with ui.razonando():
+            resp = client.messages.create(
+                model=MODELO, max_tokens=4000,
+                system=SYSTEM, tools=TOOLS, messages=mensajes,
+            )
         mensajes.append({"role": "assistant", "content": resp.content})
 
         if resp.stop_reason != "tool_use":
@@ -133,9 +140,8 @@ def diagnosticar(sintoma: str):
 
         for b in resp.content:                  # lo que el agente piensa antes de actuar
             if b.type == "text" and b.text.strip():
-                razon = ocultar(b.text.strip())
-                print(f"\n💭 [{paso}] {razon}")
-                registrar("razonamiento", paso=paso, texto=razon[:1500])
+                ui.pensando(paso, b.text.strip())
+                registrar("razonamiento", paso=paso, texto=ocultar(b.text.strip())[:1500])
 
         resultados = []
         for b in resp.content:
@@ -143,14 +149,14 @@ def diagnosticar(sintoma: str):
                 continue
             if b.name == "consultar_router":
                 router, consulta = b.input.get("router"), b.input.get("consulta")
-                print(f"  → {router} · {consulta}", end="", flush=True)
                 registrar("consulta", router=router, consulta=consulta)
-                contenido = consultar(router, consulta)
-                print(f"  ({len(contenido.splitlines())} líneas)")
+                with ui.consultando(router, consulta):
+                    contenido = consultar(router, consulta)
+                ui.consulta_hecha(router, consulta, len(contenido.splitlines()))
                 resultados.append({"type": "tool_result", "tool_use_id": b.id,
                                    "content": contenido})
             elif b.name == "proponer_cambio":
-                print(f"  → propone cambio en {b.input.get('router')}: {b.input.get('comandos')}")
+                ui.propone(b.input.get("router"), b.input.get("comandos"))
                 ok, motivo = propuesta_valida(b.input)
                 if ok:
                     ok, motivo = validate(b.input["comandos"])
@@ -161,14 +167,14 @@ def diagnosticar(sintoma: str):
                         "para que detecten el problema presente")
                 if ok:
                     propuesta = b.input
-                    print("    ✓ cumple la política y sus comprobaciones detectan el fallo actual")
+                    ui.propuesta_aceptada()
                     registrar("propuesta", router=b.input.get("router"),
                               comandos=b.input.get("comandos"),
                               justificacion=b.input.get("justificacion"),
                               comprobaciones=b.input.get("comprobaciones"))
                     msg = "Propuesta registrada. Pendiente de aprobación humana."
                 else:
-                    print(f"    ✗ rechazada por el sistema: {motivo}")
+                    ui.propuesta_rechazada(motivo)
                     registrar("propuesta_rechazada_por_politica",
                               router=b.input.get("router"),
                               comandos=b.input.get("comandos"), motivo=motivo)
@@ -181,18 +187,94 @@ def diagnosticar(sintoma: str):
 
 
 def pedir_aprobacion(p) -> bool:
-    print("\n=== CAMBIO PROPUESTO ===")
-    print(f"Router:        {p['router']}")
-    print(f"Justificación: {p['justificacion']}")
-    print("Comandos:")
-    for c in p["comandos"]:
-        print(f"    {c}")
-    print("Comprobaciones posteriores:")
-    for c in p["comprobaciones"]:
-        regla = (f"debe contener {c['debe_contener']!r}" if "debe_contener" in c
-                 else f"no debe contener {c.get('no_debe_contener')!r}")
-        print(f"    {c['router']}/{c['consulta']}: {regla}")
-    return input("\n¿Aprobar y aplicar? [s/N]: ").strip().lower() == "s"
+    ui.cambio_propuesto(p)
+    return ui.aprobar()
+
+
+def atender(sintoma: str):
+    informe, propuesta = diagnosticar(sintoma)
+    ui.informe(informe)
+    if not propuesta:
+        return
+    if pedir_aprobacion(propuesta):
+        aplicar_aprobado(propuesta["router"], propuesta["comandos"],
+                         propuesta["comprobaciones"], origen="agente")
+    else:
+        registrar("rechazado", router=propuesta["router"],
+                  comandos=propuesta["comandos"])
+        ui.info("Cambio NO aprobado. No se modificó nada.", "yellow")
+
+
+def cambiar_modelo(arg):
+    global MODELO
+    if arg is None:
+        ui.modelos(MODELOS, MODELO)
+        arg = ui.leer("Modelo (haiku/sonnet, Enter cancela)")
+        if not arg:
+            return
+    alias = arg.lower()
+    if alias not in MODELOS:
+        ui.info("Modelo no válido. Usa haiku o sonnet.", "red")
+        return
+    anterior, MODELO = MODELO, MODELOS[alias][0]
+    registrar("modelo_cambiado", anterior=anterior, nuevo=MODELO)
+    ui.info(f"Modelo cambiado: {anterior} → {MODELO}", "green")
+
+
+def manejar_comando(entrada: str):
+    partes = entrada.split()
+    cmd = partes[0].lower()
+    arg = partes[1].upper() if len(partes) > 1 else None
+    registrar("comando", nombre=ocultar(cmd)[:32], argumento=ocultar(arg)[:32] if arg else None)
+    if cmd == "/ayuda":
+        ui.ayuda()
+    elif cmd == "/estado":
+        with ui.ocupado("Consultando vecinos OSPF en los cuatro routers..."):
+            vecinos = estado_ospf()
+        ui.estado(vecinos)
+    elif cmd == "/demo":
+        demo_rollback(arg)
+    elif cmd == "/restaurar":
+        restaurar(arg)
+    elif cmd == "/probar":
+        probar_politica()
+    elif cmd == "/modelo":
+        cambiar_modelo(arg)
+    else:
+        ui.info("Comando desconocido. Escribe /ayuda.", "red")
+
+
+def consola(usuario: str, primera: str = ""):
+    ui.logo()
+    ui.banner(usuario, MODELO)
+    ui.ayuda()
+    pendiente = primera
+    while True:
+        if pendiente:
+            entrada, pendiente = pendiente, ""
+            ui.info(f"› {entrada}", "bold cyan")
+        else:
+            try:
+                entrada = ui.leer_consulta()
+            except (EOFError, KeyboardInterrupt):
+                break
+        if not entrada:
+            continue
+        if entrada.lower() in ("/salir", "/exit", "salir", "exit"):
+            break
+        try:
+            if entrada.startswith("/"):
+                manejar_comando(entrada)
+            else:
+                atender(entrada)
+        except KeyboardInterrupt:
+            ui.info("\nOperación cancelada.", "yellow")
+        except Exception as e:                 # un fallo no debe tumbar la consola
+            detalle = ocultar(str(e))
+            registrar("error", fase="consola", detalle=detalle)
+            ui.info(f"Error: {detalle}", "red")
+    registrar("sesion_cerrada")
+    ui.info("\nSesión cerrada.")
 
 
 if __name__ == "__main__":
@@ -204,19 +286,4 @@ if __name__ == "__main__":
     except (PermissionError, FileNotFoundError) as e:
         sys.exit(f"No se pudo abrir la bóveda: {e}")
     client = anthropic.Anthropic()
-
-    informe, propuesta = diagnosticar(" ".join(sys.argv[1:]))
-    print(informe)
-    if propuesta:
-        if pedir_aprobacion(propuesta):
-            registrar("aprobado", router=propuesta["router"],
-                      comandos=propuesta["comandos"])
-            print("\nAplicando...")
-            r = ejecutar_cambio(propuesta["router"], propuesta["comandos"],
-                                propuesta["comprobaciones"])
-            registrar("resultado", **r)
-            print(r)
-        else:
-            registrar("rechazado", router=propuesta["router"],
-                      comandos=propuesta["comandos"])
-            print("\nCambio NO aprobado. No se modificó nada.")
+    consola(usuario, " ".join(sys.argv[1:]))
