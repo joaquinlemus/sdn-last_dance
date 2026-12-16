@@ -5,3 +5,4 @@ __pycache__/
 backups/
 vault.enc
 users.json
+.pytest_cache/
