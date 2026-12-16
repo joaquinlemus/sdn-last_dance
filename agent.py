@@ -3,6 +3,7 @@ import sys
 import anthropic
 import getpass
 from vault import abrir
+from redact import ocultar
 from dotenv import load_dotenv
 from tools import consultar, ROUTERS, SHOW_PERMITIDOS
 from policy import validate
@@ -29,6 +30,8 @@ SYSTEM = (
     "- Una ACL definida pero no aplicada a ninguna interfaz no filtra tráfico. "
     "Los contadores de coincidencias son históricos y no prueban un bloqueo actual.\n"
     "- Si no hay una falla demostrada, NO llames a proponer_cambio.\n"
+    "- Antes de cada llamada a una herramienta, escribe una frase breve "
+    "(máximo 2 líneas) con la hipótesis que compruebas y qué esperas ver.\n"
     "Cuando conozcas la causa, llama a proponer_cambio con los comandos "
     "exactos de configuración y con comprobaciones de solo lectura que "
     "demuestren que el problema quedó resuelto. proponer_cambio NO aplica "
@@ -117,7 +120,7 @@ def diagnosticar(sintoma: str):
     registrar("sintoma", sintoma=sintoma, modelo=MODELO)
     mensajes = [{"role": "user", "content": sintoma}]
     propuesta = None
-    for _ in range(MAX_PASOS):
+    for paso in range(1, MAX_PASOS + 1):
         resp = client.messages.create(
             model=MODELO, max_tokens=4000,
             system=SYSTEM, tools=TOOLS, messages=mensajes,
@@ -128,18 +131,26 @@ def diagnosticar(sintoma: str):
             informe = "".join(b.text for b in resp.content if b.type == "text")
             return informe, propuesta
 
+        for b in resp.content:                  # lo que el agente piensa antes de actuar
+            if b.type == "text" and b.text.strip():
+                razon = ocultar(b.text.strip())
+                print(f"\n💭 [{paso}] {razon}")
+                registrar("razonamiento", paso=paso, texto=razon[:1500])
+
         resultados = []
         for b in resp.content:
             if b.type != "tool_use":
                 continue
             if b.name == "consultar_router":
                 router, consulta = b.input.get("router"), b.input.get("consulta")
-                print(f"  → consulta {b.input}")
+                print(f"  → {router} · {consulta}", end="", flush=True)
                 registrar("consulta", router=router, consulta=consulta)
                 contenido = consultar(router, consulta)
+                print(f"  ({len(contenido.splitlines())} líneas)")
                 resultados.append({"type": "tool_result", "tool_use_id": b.id,
                                    "content": contenido})
             elif b.name == "proponer_cambio":
+                print(f"  → propone cambio en {b.input.get('router')}: {b.input.get('comandos')}")
                 ok, motivo = propuesta_valida(b.input)
                 if ok:
                     ok, motivo = validate(b.input["comandos"])
@@ -150,12 +161,14 @@ def diagnosticar(sintoma: str):
                         "para que detecten el problema presente")
                 if ok:
                     propuesta = b.input
+                    print("    ✓ cumple la política y sus comprobaciones detectan el fallo actual")
                     registrar("propuesta", router=b.input.get("router"),
                               comandos=b.input.get("comandos"),
                               justificacion=b.input.get("justificacion"),
                               comprobaciones=b.input.get("comprobaciones"))
                     msg = "Propuesta registrada. Pendiente de aprobación humana."
                 else:
+                    print(f"    ✗ rechazada por el sistema: {motivo}")
                     registrar("propuesta_rechazada_por_politica",
                               router=b.input.get("router"),
                               comandos=b.input.get("comandos"), motivo=motivo)

@@ -1,14 +1,16 @@
 import re
 
-# Cada patrón debe coincidir con el comando COMPLETO (fullmatch).
+OCTETO = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"      # 0-255
+IP = rf"{OCTETO}(?:\.{OCTETO}){{3}}"
+
 PERMITIDOS = [
     r"interface Ethernet0/[1-3]",          # nunca Ethernet0/0 (gestión)
-    r"ip address \d{1,3}(\.\d{1,3}){3} \d{1,3}(\.\d{1,3}){3}",
+    rf"ip address {IP} {IP}",
     r"no ip access-group \S+ (in|out)",
     r"ip access-group \S+ (in|out)",
     r"no ip access-list extended \S+",
     r"router ospf 1",
-    r"(no )?network \d{1,3}(\.\d{1,3}){3} \d{1,3}(\.\d{1,3}){3} area 0",
+    rf"(no )?network {IP} {IP} area 0",
     r"(no )?shutdown",
 ]
 
