@@ -4,6 +4,15 @@ from changes import aplicar, revertir, conectar
 from audit import registrar
 from redact import ocultar
 
+ESPERA_MINIMA = 10      # segundos antes de la primera comprobación
+INTERVALO = 5           # segundos entre reintentos de verificación
+ESPERA_REVERSION = 15   # segundos tras revertir, antes de leer el estado OSPF
+
+
+def _norm(texto):
+    """Colapsa espacios y saltos de línea: IOS rellena distinto en cada router."""
+    return " ".join(texto.split())
+
 
 def estado_ospf():
     """Cuántos vecinos FULL ve cada router."""
@@ -19,11 +28,25 @@ def verificar(comprobaciones):
         if salida.startswith("ERROR"):
             fallos.append(f"{etiqueta}: consulta no válida")
             continue
-        if "debe_contener" in c and c["debe_contener"] not in salida:
+        norm = _norm(salida)
+        if "debe_contener" in c and _norm(c["debe_contener"]) not in norm:
             fallos.append(f"{etiqueta}: falta {c['debe_contener']!r}")
-        if "no_debe_contener" in c and c["no_debe_contener"] in salida:
+        if "no_debe_contener" in c and _norm(c["no_debe_contener"]) in norm:
             fallos.append(f"{etiqueta}: sigue apareciendo {c['no_debe_contener']!r}")
     return fallos
+
+
+def _verificar_con_sondeo(comprobaciones, espera):
+    """Espera lo mínimo y reintenta hasta que todo pase o se agote `espera`."""
+    time.sleep(ESPERA_MINIMA)
+    limite = time.monotonic() + espera
+    intentos = 1
+    fallos = verificar(comprobaciones)
+    while fallos and time.monotonic() < limite:
+        time.sleep(INTERVALO)
+        fallos = verificar(comprobaciones)
+        intentos += 1
+    return fallos, intentos
 
 
 def _revertir(router, nombre, motivos, espera):
@@ -47,7 +70,7 @@ def _revertir(router, nombre, motivos, espera):
             "respaldo": nombre, "ospf_tras_reversion": ospf}
 
 
-def ejecutar_cambio(router, comandos, comprobaciones, espera=15):
+def ejecutar_cambio(router, comandos, comprobaciones, espera=45):
     try:
         antes = estado_ospf()
     except Exception as e:
@@ -62,7 +85,7 @@ def ejecutar_cambio(router, comandos, comprobaciones, espera=15):
         detalle = ocultar(str(e))
         registrar("error", router=router, fase="aplicacion", detalle=detalle)
         return {"resultado": "error",
-                "detalle": detalle + " (si el cambio llegó a aplicarse, restaura con revert.py)",
+                "detalle": detalle + " (si el cambio llegó a aplicarse, restaura con /restaurar)",
                 "respaldo": None}
 
     registrar("aplicacion", router=router, comandos=comandos,
@@ -72,17 +95,17 @@ def ejecutar_cambio(router, comandos, comprobaciones, espera=15):
 
     fallos = []
     try:
-        time.sleep(espera)                      # deja converger OSPF
-        fallos = verificar(comprobaciones)
+        fallos, intentos = _verificar_con_sondeo(comprobaciones, espera)
         despues = estado_ospf()
         for r in ROUTERS:
             if despues[r] < antes[r]:
                 fallos.append(f"{r}: vecinos OSPF FULL bajaron de {antes[r]} a {despues[r]}")
+        registrar("verificacion", router=router, intentos=intentos, fallos=fallos)
     except Exception as e:                      # si no se puede verificar, se revierte
         fallos.append(f"la verificación no pudo completarse: {ocultar(str(e))}")
 
     if fallos:
-        return _revertir(router, nombre, fallos, espera)
+        return _revertir(router, nombre, fallos, ESPERA_REVERSION)
 
     try:
         with conectar(router) as conn:
