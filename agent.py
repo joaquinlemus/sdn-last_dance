@@ -38,6 +38,12 @@ SYSTEM = (
     "- Si no hay una falla demostrada, NO llames a proponer_cambio.\n"
     "- Antes de cada llamada a una herramienta, escribe una frase breve "
     "(máximo 2 líneas) con la hipótesis que compruebas y qué esperas ver.\n"
+    "- Propón UN solo cambio por consulta: el que ataque la causa principal del "
+    "síntoma. Si hay más hallazgos, descríbelos en el informe; se tratarán después.\n"
+    "- Las comprobaciones deben poder cumplirse después del cambio: no uses textos "
+    "que aparezcan por otros motivos (por ejemplo, 'administratively down' en una "
+    "salida donde hay interfaces sin usar siempre apagadas). Prefiere el vecino OSPF "
+    "o la ruta concreta.\n"
     "Cuando conozcas la causa, llama a proponer_cambio con los comandos "
     "exactos de configuración y con comprobaciones de solo lectura que "
     "demuestren que el problema quedó resuelto. proponer_cambio NO aplica "
@@ -123,7 +129,7 @@ def propuesta_valida(p):
 
 
 def diagnosticar(sintoma: str):
-    registrar("sintoma", sintoma=sintoma, modelo=MODELO)
+    registrar("sintoma", sintoma=ocultar(sintoma), modelo=MODELO)
     mensajes = [{"role": "user", "content": sintoma}]
     propuesta = None
     for paso in range(1, MAX_PASOS + 1):
@@ -157,14 +163,19 @@ def diagnosticar(sintoma: str):
                                    "content": contenido})
             elif b.name == "proponer_cambio":
                 ui.propone(b.input.get("router"), b.input.get("comandos"))
-                ok, motivo = propuesta_valida(b.input)
-                if ok:
-                    ok, motivo = validate(b.input["comandos"])
-                if ok and not verificar(b.input["comprobaciones"]):
-                    ok, motivo = False, (
-                        "ninguna comprobación falla en el estado actual, así que "
-                        "no demuestran que el cambio arregle algo; reformúlalas "
-                        "para que detecten el problema presente")
+                if propuesta is not None:
+                    ok, motivo = False, ("ya hay una propuesta registrada en esta consulta; "
+                                         "solo se tramita un cambio por vez. Menciona el "
+                                         "resto de hallazgos en tu informe.")
+                else:
+                    ok, motivo = propuesta_valida(b.input)
+                    if ok:
+                        ok, motivo = validate(b.input["comandos"])
+                    if ok and not verificar(b.input["comprobaciones"]):
+                        ok, motivo = False, (
+                            "ninguna comprobación falla en el estado actual, así que "
+                            "no demuestran que el cambio arregle algo; reformúlalas "
+                            "para que detecten el problema presente")
                 if ok:
                     propuesta = b.input
                     ui.propuesta_aceptada()
@@ -178,8 +189,12 @@ def diagnosticar(sintoma: str):
                     registrar("propuesta_rechazada_por_politica",
                               router=b.input.get("router"),
                               comandos=b.input.get("comandos"), motivo=motivo)
-                    msg = (f"Propuesta rechazada: {motivo}. "
-                           "Corrígela y vuelve a llamar a proponer_cambio.")
+                    if propuesta is not None:
+                        msg = (f"Propuesta rechazada: {motivo}. No vuelvas a llamar a "
+                               "proponer_cambio: termina con tu informe.")
+                    else:
+                        msg = (f"Propuesta rechazada: {motivo}. "
+                               "Corrígela y vuelve a llamar a proponer_cambio.")
                 resultados.append({"type": "tool_result", "tool_use_id": b.id,
                                    "content": msg, "is_error": not ok})
         mensajes.append({"role": "user", "content": resultados})
